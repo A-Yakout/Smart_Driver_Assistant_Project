@@ -2,7 +2,6 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
-
 @dataclass
 class Indicators:
     ear: Optional[float] = None
