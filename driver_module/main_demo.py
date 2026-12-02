@@ -1,10 +1,10 @@
 import cv2
-from tracker import FaceTracker
+from shahd_test import FaceTracker
 from indicators import IndicatorEngine
 
 SOURCE = 0   # أو "test_video.mp4" لفيديو مسجل
 
-cap = cv2.VideoCapture(SOURCE)
+cap = cv2.VideoCapture(SOURCE, cv2.CAP_DSHOW) if isinstance(SOURCE, int) else cv2.VideoCapture(SOURCE)
 tracker, engine = FaceTracker(), IndicatorEngine()
 
 while True:
