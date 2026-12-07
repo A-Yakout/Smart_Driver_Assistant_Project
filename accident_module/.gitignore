@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+# large or regenerated data
+training/feats/
+training/ext_feats/
+training/tads1_runs/
+accident_out/
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.gif
+*.npz
+!models/clip_text.npz
+# secrets
+.env

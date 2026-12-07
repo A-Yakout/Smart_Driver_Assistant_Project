@@ -1,0 +1,193 @@
+"""
+AccidentMonitor - detects a suspected crash from a dashcam stream and emits an Event-Schema event.
+
+Usage (live / frame by frame):
+    mon = AccidentMonitor()
+    for frame, t in source:                  # t = timestamp in seconds
+        out = mon.process_frame(frame, t)
+        if out.event:                        # a dict in the shared Event Schema (type="crash_suspected")
+            send_to_alert_engine(out.event)
+
+Usage (a video file):
+    result = AccidentMonitor().analyze_video("clip.mp4")
+
+Design notes
+- Frames are sub-sampled to ~10 FPS (the training rate). One decision every 0.2 s on the last 1.6 s.
+- The first 1.6 s after start()/reset() is a warm-up: no decision is produced.
+- The probability is NOT calibrated and the "severity" in the event is derived from it (not injury severity).
+- Nothing is sent anywhere from this module; no emergency service is contacted.
+"""
+from __future__ import annotations
+
+import json
+import math
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Deque, List, Optional
+
+import cv2
+import numpy as np
+
+from .features import (STRIDE, TARGET_FPS, WIN, ClipEmbedder, MotionTracker, resize_max,
+                       window_vector)
+
+_MODELS_DIR = Path(__file__).resolve().parent / "models"
+
+
+@dataclass
+class AccidentOutput:
+    t: float
+    sampled: bool                    # False if this frame was skipped by the 10 FPS sampler
+    ready: bool                      # False during warm-up (fewer than 16 sampled frames)
+    prob: Optional[float]            # latest window probability (None until the first window)
+    alarm: bool                      # persistence-confirmed alarm state
+    event: Optional[dict] = None     # set only on the frame where a new alarm starts
+    new_window: bool = False         # True when a new decision (window probability) was just computed
+
+
+class AccidentEventEmitter:
+    """Builds events in the project Event Schema (and optionally appends them to a JSONL file)."""
+    SCHEMA_VERSION = "0.1"
+    MODULE = "accident_detection"
+    TYPE = "crash_suspected"
+
+    def __init__(self, trip_id: str = "trip_demo", driver_id: str = "driver_demo",
+                 jsonl_path: Optional[str] = None):
+        self.trip_id, self.driver_id = trip_id, driver_id
+        self.jsonl_path = jsonl_path
+        self.location = {"lat": None, "lon": None, "simulated": True}
+
+    def set_location(self, lat: float, lon: float) -> None:
+        """The Edge App passes the simulated GPS position here."""
+        self.location = {"lat": lat, "lon": lon, "simulated": True}
+
+    @staticmethod
+    def severity_from_prob(p: float) -> int:
+        """1-4 from the model probability. A heuristic level, not an injury/crash severity."""
+        return 1 if p < 0.4 else 2 if p < 0.6 else 3 if p < 0.8 else 4
+
+    def build(self, prob: float, t: float, threshold: float, persistence: int) -> dict:
+        return {
+            "schema_version": self.SCHEMA_VERSION,
+            "event_id": str(uuid.uuid4()),
+            "trip_id": self.trip_id,
+            "driver_id": self.driver_id,
+            "type": self.TYPE,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "severity": self.severity_from_prob(prob),
+            "confidence": round(float(prob), 3),          # model score, not a calibrated probability
+            "module": self.MODULE,
+            "location": dict(self.location),
+            "data": {"video_time_s": round(float(t), 2), "threshold": threshold,
+                     "persistence_windows": persistence, "model": "ccd_xgb_v1"},
+            "status": "new",
+        }
+
+    def write(self, event: dict) -> None:
+        if self.jsonl_path:
+            Path(self.jsonl_path).parent.mkdir(parents=True, exist_ok=True)
+            with open(self.jsonl_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+class AccidentMonitor:
+    def __init__(self, model_path: Optional[str] = None, cfg_path: Optional[str] = None,
+                 threshold: Optional[float] = None, persistence: Optional[int] = None,
+                 cooldown_s: float = 5.0, emitter: Optional[AccidentEventEmitter] = None,
+                 embedder: Optional[Callable] = None, model=None, device: Optional[str] = None):
+        cfg = json.load(open(cfg_path or _MODELS_DIR / "accident_cfg.json"))
+        self.threshold = float(threshold if threshold is not None else cfg["threshold"])
+        self.persistence = int(persistence if persistence is not None else cfg["persistence_windows"])
+        if model is None:
+            from xgboost import XGBClassifier
+            model = XGBClassifier()
+            model.load_model(str(model_path or _MODELS_DIR / "accident_xgb.json"))
+        self.model = model
+        self.embedder = embedder or ClipEmbedder(device=device)   # CLIP loads on first use
+        self.emitter = emitter or AccidentEventEmitter()
+        self.cooldown_s = cooldown_s
+        self.reset()
+
+    # ------------------------------------------------------------------ state
+    def reset(self) -> None:
+        """Call at the start of every trip / video."""
+        self._emb: Deque[np.ndarray] = deque(maxlen=WIN)
+        self._mot: Deque[np.ndarray] = deque(maxlen=WIN)
+        self._motion = MotionTracker()
+        self._raw: Deque[bool] = deque(maxlen=self.persistence)
+        self._kept = 0
+        self._last_kept_t: Optional[float] = None
+        self._prev_t: Optional[float] = None
+        self._last_event_t = -1e9
+        self._prev_alarm = False
+        self._prob: Optional[float] = None
+
+    def _should_keep(self, t: float) -> bool:
+        """Sub-sample to ~TARGET_FPS using the nearest source frame to each 0.1 s tick."""
+        period = 1.0 / TARGET_FPS
+        keep = True
+        if self._last_kept_t is not None:
+            frame_dt = (t - self._prev_t) if self._prev_t is not None else 0.0
+            keep = (t - self._last_kept_t) + 0.5 * frame_dt >= period - 1e-6
+        self._prev_t = t
+        return keep
+
+    # ------------------------------------------------------------------ main API
+    def process_frame(self, frame_bgr: np.ndarray, t: float) -> AccidentOutput:
+        if not self._should_keep(t):
+            return AccidentOutput(t, False, len(self._emb) == WIN, self._prob, self._prev_alarm)
+        self._last_kept_t = t
+        frame = resize_max(frame_bgr)
+        self._emb.append(np.asarray(self.embedder([frame])[0]))
+        self._mot.append(self._motion.update(frame))
+        self._kept += 1
+        if self._kept == 2:                       # training convention: motion[0] = motion[1]
+            self._mot[0] = self._mot[1].copy()
+
+        ready = len(self._emb) == WIN
+        if not ready or (self._kept - WIN) % STRIDE != 0:
+            return AccidentOutput(t, True, ready, self._prob, self._prev_alarm)
+
+        vec = window_vector(np.stack(self._emb), np.stack(self._mot), 0, WIN)
+        self._prob = float(self.model.predict_proba(vec[None])[0, 1])
+        self._raw.append(self._prob >= self.threshold)
+        alarm = len(self._raw) == self.persistence and all(self._raw)
+
+        event = None
+        if alarm and not self._prev_alarm and t - self._last_event_t >= self.cooldown_s:
+            event = self.emitter.build(self._prob, t, self.threshold, self.persistence)
+            self.emitter.write(event)
+            self._last_event_t = t
+        self._prev_alarm = alarm
+        return AccidentOutput(t, True, True, self._prob, alarm, event, True)
+
+    def analyze_video(self, path: str, max_seconds: Optional[float] = None) -> dict:
+        """Run on a video file. Returns {'events': [...], 'timeline': [(t, prob), ...], 'duration_s': ...}."""
+        self.reset()
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            raise FileNotFoundError(f"cannot open {path}")
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not fps or math.isnan(fps) or fps < 1:
+            fps = 30.0
+        events: List[dict] = []
+        timeline: List[tuple] = []
+        i = 0
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            t = i / fps
+            i += 1
+            if max_seconds is not None and t > max_seconds:
+                break
+            out = self.process_frame(frame, t)
+            if out.new_window:
+                timeline.append((round(t, 3), round(out.prob, 4)))
+            if out.event:
+                events.append(out.event)
+        cap.release()
+        return {"events": events, "timeline": timeline, "duration_s": round(i / fps, 2), "fps": fps}
