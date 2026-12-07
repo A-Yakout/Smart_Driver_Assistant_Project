@@ -32,9 +32,38 @@ import cv2
 import numpy as np
 
 from .features import (STRIDE, TARGET_FPS, WIN, ClipEmbedder, MotionTracker, resize_max,
-                       window_vector)
+                       validate_frame, window_vector)
 
 _MODELS_DIR = Path(__file__).resolve().parent / "models"
+
+
+def _readable_file(path: Path, label: str) -> Path:
+    path = path.expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} file not found: {path}")
+    try:
+        with path.open("rb") as file:
+            file.read(1)
+    except OSError as exc:
+        raise OSError(f"{label} file is not readable: {path}") from exc
+    return path
+
+
+def _finite_float(value, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number")
+    return number
+
+
+def _validate_max_seconds(max_seconds: Optional[float]) -> None:
+    if max_seconds is not None and _finite_float(max_seconds, "max_seconds") <= 0:
+        raise ValueError("max_seconds must be finite and greater than 0 when provided")
 
 
 @dataclass
@@ -62,14 +91,30 @@ class AccidentEventEmitter:
 
     def set_location(self, lat: float, lon: float) -> None:
         """The Edge App passes the simulated GPS position here."""
-        self.location = {"lat": lat, "lon": lon, "simulated": True}
+        self.location = {
+            "lat": _finite_float(lat, "latitude"),
+            "lon": _finite_float(lon, "longitude"),
+            "simulated": True,
+        }
 
     @staticmethod
     def severity_from_prob(p: float) -> int:
         """1-4 from the model probability. A heuristic level, not an injury/crash severity."""
+        p = _finite_float(p, "crash score")
+        if not 0.0 <= p <= 1.0:
+            raise ValueError("crash score must be finite and between 0 and 1")
         return 1 if p < 0.4 else 2 if p < 0.6 else 3 if p < 0.8 else 4
 
     def build(self, prob: float, t: float, threshold: float, persistence: int) -> dict:
+        prob = _finite_float(prob, "crash score")
+        t = _finite_float(t, "event time")
+        threshold = _finite_float(threshold, "threshold")
+        if t < 0:
+            raise ValueError("event time must be finite and non-negative")
+        if not 0.0 < threshold < 1.0:
+            raise ValueError("threshold must be finite and between 0 and 1")
+        if isinstance(persistence, bool) or int(persistence) != persistence or persistence < 1:
+            raise ValueError("persistence must be an integer greater than or equal to 1")
         return {
             "schema_version": self.SCHEMA_VERSION,
             "event_id": str(uuid.uuid4()),
@@ -98,17 +143,39 @@ class AccidentMonitor:
                  threshold: Optional[float] = None, persistence: Optional[int] = None,
                  cooldown_s: float = 5.0, emitter: Optional[AccidentEventEmitter] = None,
                  embedder: Optional[Callable] = None, model=None, device: Optional[str] = None):
-        cfg = json.load(open(cfg_path or _MODELS_DIR / "accident_cfg.json"))
-        self.threshold = float(threshold if threshold is not None else cfg["threshold"])
-        self.persistence = int(persistence if persistence is not None else cfg["persistence_windows"])
+        config_file = _readable_file(Path(cfg_path or _MODELS_DIR / "accident_cfg.json"), "model config")
+        try:
+            with config_file.open("r", encoding="utf-8") as file:
+                cfg = json.load(file)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"model config is unreadable or invalid JSON: {config_file}") from exc
+        if not isinstance(cfg, dict) or "threshold" not in cfg or "persistence_windows" not in cfg:
+            raise ValueError(f"model config is missing threshold or persistence_windows: {config_file}")
+        try:
+            self.threshold = float(threshold if threshold is not None else cfg["threshold"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("threshold must be a finite number between 0 and 1") from exc
+        if not math.isfinite(self.threshold) or not 0.0 < self.threshold < 1.0:
+            raise ValueError("threshold must be finite and between 0 and 1")
+        raw_persistence = persistence if persistence is not None else cfg["persistence_windows"]
+        if isinstance(raw_persistence, bool):
+            raise ValueError("persistence must be an integer greater than or equal to 1")
+        persistence_value = _finite_float(raw_persistence, "persistence")
+        if persistence_value < 1 or not persistence_value.is_integer():
+            raise ValueError("persistence must be an integer greater than or equal to 1")
+        self.persistence = int(persistence_value)
+        cooldown_s = _finite_float(cooldown_s, "cooldown_s")
+        if cooldown_s < 0:
+            raise ValueError("cooldown_s must be finite and greater than or equal to 0")
+        self.cooldown_s = cooldown_s
         if model is None:
             from xgboost import XGBClassifier
             model = XGBClassifier()
-            model.load_model(str(model_path or _MODELS_DIR / "accident_xgb.json"))
+            weights_file = _readable_file(Path(model_path or _MODELS_DIR / "accident_xgb.json"), "model weights")
+            model.load_model(str(weights_file))
         self.model = model
         self.embedder = embedder or ClipEmbedder(device=device)   # CLIP loads on first use
         self.emitter = emitter or AccidentEventEmitter()
-        self.cooldown_s = cooldown_s
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -137,12 +204,22 @@ class AccidentMonitor:
 
     # ------------------------------------------------------------------ main API
     def process_frame(self, frame_bgr: np.ndarray, t: float) -> AccidentOutput:
+        t = _finite_float(t, "frame timestamp")
+        if t < 0:
+            raise ValueError("frame timestamp must be finite and non-negative")
+        validate_frame(frame_bgr)
         if not self._should_keep(t):
             return AccidentOutput(t, False, len(self._emb) == WIN, self._prob, self._prev_alarm)
         self._last_kept_t = t
         frame = resize_max(frame_bgr)
-        self._emb.append(np.asarray(self.embedder([frame])[0]))
-        self._mot.append(self._motion.update(frame))
+        embedding = np.asarray(self.embedder([frame]))
+        if embedding.shape != (1, 512) or not np.isfinite(embedding).all():
+            raise ValueError("frame embedder must return one finite 512-value embedding")
+        motion = self._motion.update(frame)
+        if motion.shape != (3,) or not np.isfinite(motion).all():
+            raise ValueError("motion features must contain three finite values")
+        self._emb.append(embedding[0])
+        self._mot.append(motion)
         self._kept += 1
         if self._kept == 2:                       # training convention: motion[0] = motion[1]
             self._mot[0] = self._mot[1].copy()
@@ -152,7 +229,14 @@ class AccidentMonitor:
             return AccidentOutput(t, True, ready, self._prob, self._prev_alarm)
 
         vec = window_vector(np.stack(self._emb), np.stack(self._mot), 0, WIN)
-        self._prob = float(self.model.predict_proba(vec[None])[0, 1])
+        if not np.isfinite(vec).all():
+            raise ValueError("model input features contain non-finite values")
+        scores = np.asarray(self.model.predict_proba(vec[None]))
+        if scores.shape != (1, 2) or not np.isfinite(scores).all():
+            raise ValueError("model must return two finite class scores for each frame window")
+        self._prob = float(scores[0, 1])
+        if not 0.0 <= self._prob <= 1.0:
+            raise ValueError("model crash score must be between 0 and 1")
         self._raw.append(self._prob >= self.threshold)
         alarm = len(self._raw) == self.persistence and all(self._raw)
 
@@ -166,28 +250,38 @@ class AccidentMonitor:
 
     def analyze_video(self, path: str, max_seconds: Optional[float] = None) -> dict:
         """Run on a video file. Returns {'events': [...], 'timeline': [(t, prob), ...], 'duration_s': ...}."""
+        _validate_max_seconds(max_seconds)
         self.reset()
         cap = cv2.VideoCapture(str(path))
         if not cap.isOpened():
+            cap.release()
             raise FileNotFoundError(f"cannot open {path}")
         fps = cap.get(cv2.CAP_PROP_FPS)
-        if not fps or math.isnan(fps) or fps < 1:
+        if not math.isfinite(float(fps)) or fps < 1:
             fps = 30.0
         events: List[dict] = []
         timeline: List[tuple] = []
         i = 0
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            t = i / fps
-            i += 1
-            if max_seconds is not None and t > max_seconds:
-                break
-            out = self.process_frame(frame, t)
-            if out.new_window:
-                timeline.append((round(t, 3), round(out.prob, 4)))
-            if out.event:
-                events.append(out.event)
-        cap.release()
-        return {"events": events, "timeline": timeline, "duration_s": round(i / fps, 2), "fps": fps}
+        try:
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                t = i / fps
+                i += 1
+                if max_seconds is not None and t > max_seconds:
+                    break
+                out = self.process_frame(frame, t)
+                if out.new_window:
+                    timeline.append((round(t, 3), float(out.prob)))
+                if out.event:
+                    events.append(out.event)
+        finally:
+            cap.release()
+        return {
+            "events": events,
+            "timeline": timeline,
+            "duration_s": round(i / fps, 2),
+            "fps": fps,
+            "frames_read": i,
+        }

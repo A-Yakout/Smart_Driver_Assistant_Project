@@ -167,6 +167,19 @@ Run from `accident_module/training/` with the CCD folder as the data root (set t
 
 `ccd_common.py` holds the training-time feature code and must stay equal to `features.py`.
 
+## Fixed-operating-point evaluation
+
+Run from the project root and provide the local test-video folders:
+
+```powershell
+python -m accident_module.sensitivity_sweep `
+  --crash-dir path\to\acc_videos `
+  --normal-dir path\to\normal_videos `
+  --hard-negative-dir path\to\hard_negatives
+```
+
+The script reads the saved CCD OOF scores and scores each local video once, then evaluates the requested threshold/persistence combinations without fitting or modifying the model or config. Results are written to `accident_module/results/sensitivity_sweep.csv`. OOF persistence follows `step6_eval.py` by rolling over available rows (gaps are reported); local crash detection follows `step8b_external.py` (alarm at or after one second before the labeled onset). Runtime metrics are measured only on local videos, not reconstructed for precomputed OOF predictions. The small external sample is descriptive and is not used to select an operating point.
+
 ## Integration checklist (for the Edge App)
 
 - Feed frames in order with a timestamp in seconds; any FPS (the monitor sub-samples).
