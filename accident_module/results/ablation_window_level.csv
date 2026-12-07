@@ -1,0 +1,7 @@
+features,model,AUC,PR_AUC,bestF1
+motion,logreg,0.741,0.544,0.513
+motion,xgb,0.775,0.59,0.528
+motion+clip,logreg,0.794,0.596,0.549
+motion+clip,xgb,0.815,0.638,0.565
+motion+clip+emb,logreg,0.919,0.773,0.703
+motion+clip+emb,xgb,0.926,0.797,0.712

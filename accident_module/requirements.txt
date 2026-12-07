@@ -1,0 +1,11 @@
+numpy
+opencv-python
+torch
+torchvision
+transformers
+pillow
+xgboost
+# training and analysis only
+pandas
+scikit-learn
+matplotlib
