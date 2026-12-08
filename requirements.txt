@@ -1,0 +1,43 @@
+# Smart Driver Assistant — driver monitoring
+# الإصدارات دي مأخوذة من البيئة الشغالة فعلاً (new_env) مش من تخمين.
+#
+# بايثون 3.11  — مهم، mediapipe 0.10.x مالهاش wheels لإصدارات أحدث
+#
+#   python -m venv new_env
+#   new_env\Scripts\activate
+#   pip install -r requirements.txt
+
+
+# ============ الأساسيات ============
+mediapipe==0.10.11
+ultralytics==8.4.188
+
+# انتبه: اختار واحدة بس من اتنين opencv.
+# لو ثبّتت opencv-python و opencv-contrib-python مع بعض، الاتنين
+# بيكتبوا في نفس مجلد cv2 وآخر واحد اتثبّت هو اللي بيكسب — والنتيجة
+# أخطاء غريبة في import. الـ contrib نسخة أشمل فخدها لوحدها.
+opencv-contrib-python==4.11.0.86
+
+
+# ============ مثبّتة بالظبط لأنها بتكسر ============
+# mediapipe 0.10.x بيقع مع numpy 2.x — ده أشهر سبب لفشل التثبيت
+numpy==1.26.4
+# ونفس الكلام مع protobuf 4.x و 5.x
+protobuf==3.20.3
+
+
+# ============ بتيجي مع ultralytics ============
+# مثبّتة عشان كل واحد في التيم يبقى على نفس النسخة
+torch==2.14.1
+torchvision==0.29.1
+scipy==1.11.4
+PyYAML==6.0.3
+pillow==13.0.0
+requests==2.34.2
+psutil==7.2.2
+matplotlib==3.11.2
+
+
+# ============ اختياري — مش مستخدمة حالياً ============
+# scikit-fuzzy==0.5.0    # لو رجّعنا fuzzy_engine للـ risk scoring
+# sounddevice==0.5.6     # لو ضفنا صوت إنذار عند DANGER

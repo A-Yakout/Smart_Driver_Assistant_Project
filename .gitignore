@@ -1,0 +1,24 @@
+# البيئة الافتراضية
+new_env/
+venv/
+.venv/
+
+# ملفات بايثون المؤقتة
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# أوزان الموديلات — بتتحمّل أوتوماتيك أول تشغيل
+# (face_landmarker.task من ensure_face_model_intact، و *.pt من ultralytics)
+*.pt
+*.task
+*.task.part
+*.onnx
+
+# المحررات
+.vscode/
+.idea/
+
+# ويندوز
+Thumbs.db
+desktop.ini
